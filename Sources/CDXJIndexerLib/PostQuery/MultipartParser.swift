@@ -1,74 +1,170 @@
 import Foundation
 
-/// Simple multipart/form-data parser.
-/// Parses boundary-separated parts and extracts name/value pairs.
+/// Byte-oriented multipart/form-data parser.
+/// Splits parts on boundary bytes and headers/body on blank-line bytes;
+/// part bodies are kept as raw `Data` (only the framing CRLF/LF before the
+/// next boundary is stripped, content whitespace is never trimmed).
 public struct MultipartParser {
     public struct Part {
         public let name: String
-        public let value: String
+        public let filename: String?
+        public let raw: Data
     }
 
     /// Parse multipart form data.
     /// - Parameters:
     ///   - data: The form data bytes
     ///   - boundary: The multipart boundary string
-    /// - Returns: Array of name/value parts
+    /// - Returns: Array of name/filename/raw parts
     public static func parse(data: Data, boundary: String) throws -> [Part] {
-        guard let str = String(data: data, encoding: .utf8) else {
-            throw MultipartError.invalidEncoding
-        }
-
-        let delimiter = "--" + boundary
-        let sections = str.components(separatedBy: delimiter)
+        guard !boundary.isEmpty else { throw MultipartError.missingBoundary }
+        let delimiter = Array("--\(boundary)".utf8)
+        let sections = splitSections([UInt8](data), delimiter: delimiter)
         var parts: [Part] = []
 
-        for section in sections {
-            let trimmed = section.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed == "--" { continue }
+        // sections[0] is the preamble before the first delimiter.
+        for section in sections.dropFirst() {
+            // "--" right after a delimiter is the closing terminator.
+            if section.starts(with: [0x2D, 0x2D]) { break }
 
-            // Parse headers and body separated by blank line
-            let headerBodySep = "\r\n\r\n"
-            guard let sepRange = section.range(of: headerBodySep) else {
-                // Try \n\n
-                guard let sepRange2 = section.range(of: "\n\n") else { continue }
-                let headers = String(section[section.startIndex..<sepRange2.lowerBound])
-                let body = String(section[sepRange2.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let name = extractName(from: headers) {
-                    parts.append(Part(name: name, value: body))
-                }
-                continue
+            var content = section[...]
+            if content.starts(with: [0x0D, 0x0A]) {
+                content = content.dropFirst(2)
+            } else if content.first == 0x0A {
+                content = content.dropFirst()
             }
 
-            let headers = String(section[section.startIndex..<sepRange.lowerBound])
-            let body = String(section[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if let name = extractName(from: headers) {
-                parts.append(Part(name: name, value: body))
-            }
+            guard let (headerBytes, bodyBytes) = splitHeadersBody(Array(content)) else { continue }
+            let headers = String(bytes: headerBytes, encoding: .utf8)
+                ?? String(decoding: headerBytes, as: UTF8.self)
+            guard let params = dispositionParams(from: headers) else { continue }
+            parts.append(Part(name: params.name, filename: params.filename, raw: Data(bodyBytes)))
         }
-
         return parts
     }
 
-    private static func extractName(from headers: String) -> String? {
-        // Look for Content-Disposition: form-data; name="fieldname"
-        for line in headers.components(separatedBy: "\r\n") + headers.components(separatedBy: "\n") {
-            if line.lowercased().contains("content-disposition") {
-                if let nameRange = line.range(of: "name=\"") {
-                    let afterName = line[nameRange.upperBound...]
-                    if let endQuote = afterName.firstIndex(of: "\"") {
-                        return String(afterName[afterName.startIndex..<endQuote])
-                    }
-                }
-                // Try without quotes
-                if let nameRange = line.range(of: "name=") {
-                    let afterName = line[nameRange.upperBound...]
-                    let value = afterName.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces)
-                    return value
-                }
+    private static func splitSections(_ bytes: [UInt8], delimiter: [UInt8]) -> [[UInt8]] {
+        var sections: [[UInt8]] = []
+        var start = 0
+        var i = 0
+        while i + delimiter.count <= bytes.count {
+            if Array(bytes[i..<(i + delimiter.count)]) == delimiter {
+                sections.append(Array(bytes[start..<i]))
+                i += delimiter.count
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        sections.append(Array(bytes[start..<bytes.count]))
+        return sections
+    }
+
+    private static func range(of needle: [UInt8], in haystack: [UInt8]) -> Range<Int>? {
+        guard !needle.isEmpty, needle.count <= haystack.count else { return nil }
+        for i in 0...(haystack.count - needle.count) {
+            if Array(haystack[i..<(i + needle.count)]) == needle {
+                return i..<(i + needle.count)
             }
         }
         return nil
+    }
+
+    /// Split a section into header bytes and raw body bytes on the first
+    /// blank line (`\r\n\r\n`, falling back to `\n\n`). Strips exactly one
+    /// framing line break (CRLF or LF) from the end of the body.
+    private static func splitHeadersBody(_ section: [UInt8]) -> (headers: [UInt8], body: [UInt8])? {
+        let separator: Range<Int>?
+        if let crlf = range(of: [0x0D, 0x0A, 0x0D, 0x0A], in: section) {
+            separator = crlf
+        } else {
+            separator = range(of: [0x0A, 0x0A], in: section)
+        }
+        guard let sep = separator else { return nil }
+        var body = Array(section[sep.upperBound...])
+        if body.count >= 2, body[body.count - 2] == 0x0D, body[body.count - 1] == 0x0A {
+            body.removeLast(2)
+        } else if body.last == 0x0A {
+            body.removeLast()
+        }
+        return (Array(section[..<sep.lowerBound]), body)
+    }
+
+    /// Parse `Content-Disposition` parameters by key, so `filename="..."`
+    /// can never be mistaken for `name="..."` (substring trap).
+    private static func dispositionParams(from headers: String)
+        -> (name: String, filename: String?)?
+    {
+        for rawLine in headers.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = String(rawLine)
+            if line.hasSuffix("\r") { line.removeLast() }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("content-disposition") else { continue }
+            guard let colon = trimmed.firstIndex(of: ":") else { return nil }
+            let rest = trimmed[trimmed.index(after: colon)...]
+            var name: String?
+            var filename: String?
+            for token in splitRespectingQuotes(rest).dropFirst() {
+                guard let eq = token.firstIndex(of: "=") else { continue }
+                let key = token[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = unquote(String(token[token.index(after: eq)...]))
+                if key == "name" {
+                    name = value
+                } else if key == "filename" {
+                    filename = value
+                }
+            }
+            if let name { return (name, filename) }
+            return nil
+        }
+        return nil
+    }
+
+    private static func splitRespectingQuotes(_ string: Substring) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inQuotes = false
+        var escaped = false
+        for ch in string {
+            if escaped {
+                current.append(ch)
+                escaped = false
+            } else if inQuotes && ch == "\\" {
+                current.append(ch)
+                escaped = true
+            } else if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+            } else if ch == ";" && !inQuotes {
+                tokens.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        tokens.append(current)
+        return tokens
+    }
+
+    private static func unquote(_ string: String) -> String {
+        let trimmed = string.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") else {
+            return trimmed
+        }
+        let inner = trimmed.dropFirst().dropLast()
+        var result = ""
+        var escaped = false
+        for ch in inner {
+            if escaped {
+                result.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else {
+                result.append(ch)
+            }
+        }
+        return result
     }
 }
 

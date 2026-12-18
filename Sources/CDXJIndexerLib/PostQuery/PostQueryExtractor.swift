@@ -64,8 +64,27 @@ public struct PostQueryExtractor {
                 if !boundary.isEmpty {
                     do {
                         let parts = try MultipartParser.parse(data: queryData, boundary: boundary)
-                        let pairs = parts.map { ($0.name, $0.value) }
-                        return urlEncodeForm(pairs)
+                        return parts.map { part -> String in
+                            let encodedName = formEncode(part.name)
+                            let encodedValue: String
+                            if let filename = part.filename, !filename.isEmpty {
+                                // File part: percent-encode the raw bytes
+                                // (upstream fbbf1e8; matches the bytes pywb's
+                                // cgi.FieldStorage produces at replay time).
+                                encodedValue = percentEncodeBytes(part.raw)
+                            } else if let value = String(data: part.raw, encoding: .utf8) {
+                                encodedValue = formEncode(value)
+                            } else {
+                                // OWNER DECISION (b): retain the fbbf1e8
+                                // per-part base64 fallback for a non-file
+                                // part that is not valid UTF-8, deliberately
+                                // diverging from upstream HEAD (03e4307
+                                // removed the fallback and raises) so one
+                                // malformed part cannot abort indexing.
+                                encodedValue = formEncode(handleBinary(part.raw))
+                            }
+                            return "\(encodedName)=\(encodedValue)"
+                        }.joined(separator: "&")
                     } catch {
                         return handleBinary(queryData)
                     }
@@ -118,19 +137,32 @@ public struct PostQueryExtractor {
             .removingPercentEncoding ?? string
     }
 
-    /// URL-encode key=value pairs for form data.
-    private static func urlEncodeForm(_ pairs: [(String, String)]) -> String {
-        pairs.map { key, value in
-            let k = formEncode(key)
-            let v = formEncode(value)
-            return "\(k)=\(v)"
-        }.joined(separator: "&")
+    /// Percent-encode raw bytes exactly like Python's
+    /// `urllib.parse.quote_plus` on bytes (the `urlencode` quote_via):
+    /// unreserved bytes (A-Z a-z 0-9 `-` `_` `.` `~`) pass through,
+    /// space (0x20) becomes `+`, every other byte becomes `%XX` uppercase.
+    static func percentEncodeBytes(_ data: Data) -> String {
+        let hex: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7",
+                                "8", "9", "A", "B", "C", "D", "E", "F"]
+        var result = ""
+        result.reserveCapacity(data.count)
+        for byte in data {
+            switch byte {
+            case 0x20:
+                result.append("+")
+            case 0x2D, 0x2E, 0x5F, 0x7E, 0x30...0x39, 0x41...0x5A, 0x61...0x7A:
+                result.append(Character(UnicodeScalar(byte)))
+            default:
+                result.append("%")
+                result.append(hex[Int(byte >> 4)])
+                result.append(hex[Int(byte & 0x0F)])
+            }
+        }
+        return result
     }
 
     private static func formEncode(_ string: String) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-_.~")
-        return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
+        percentEncodeBytes(Data(string.utf8))
     }
 
     /// Truncate query string to max length.

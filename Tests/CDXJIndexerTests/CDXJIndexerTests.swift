@@ -220,4 +220,171 @@ final class CDXJIndexerTests: XCTestCase {
         )
         XCTAssertEqual("http://example.com/" + appendStr, "http://example.com/?__wb_method=OPTIONS")
     }
+
+    // MARK: - Multipart Binary File Parts (G1 backport)
+
+    private func makeMultipartBody(boundary: String, parts: [(headers: String, body: Data)]) -> Data {
+        var body = Data()
+        for part in parts {
+            body.append(Data("--\(boundary)\r\n\(part.headers)\r\n\r\n".utf8))
+            body.append(part.body)
+            body.append(Data("\r\n".utf8))
+        }
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        return body
+    }
+
+    private func multipartQuery(_ body: Data, boundary: String) -> String {
+        PostQueryExtractor.queryExtract(
+            mime: "multipart/form-data; boundary=\(boundary)",
+            length: String(body.count),
+            data: body,
+            url: "http://example.com/"
+        )
+    }
+
+    /// Upstream test_post_extract_binary_multipart_data, verbatim body:
+    /// a file part (filename="blob") holding byte 0x9C (invalid UTF-8)
+    /// must percent-encode to %9C, with the ts text part preserved.
+    func testPostExtractBinaryMultipartData() {
+        var body = Data()
+        body.append(Data("------WebKitFormBoundaryXcDvJJ9bNZr1ZUTB\r\nContent-Disposition: form-data;name=\"ts\"\r\n\r\n1761714108199\r\n------WebKitFormBoundaryXcDvJJ9bNZr1ZUTB\r\nContent-Disposition: form-data; name=\"post_0\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        body.append(0x9C)
+        body.append(Data("\r\n------WebKitFormBoundaryXcDvJJ9bNZr1ZUTB--\r\n".utf8))
+
+        let (query, appendStr) = PostQueryExtractor.appendMethodQuery(
+            method: "POST",
+            contentType: "multipart/form-data; boundary=----WebKitFormBoundaryXcDvJJ9bNZr1ZUTB",
+            contentLength: String(body.count),
+            stream: body,
+            url: "http://example.com/"
+        )
+        XCTAssertEqual(query, "ts=1761714108199&post_0=%9C")
+        XCTAssertEqual("http://example.com/" + appendStr,
+                       "http://example.com/?__wb_method=POST&ts=1761714108199&post_0=%9C")
+    }
+
+    /// Byte-range parity vs Python urllib.parse.quote_plus on bytes:
+    /// hardcoded unescaped set = A-Z a-z 0-9 and - _ . ~ ; space -> '+';
+    /// every other byte -> %XX uppercase.
+    func testPercentEncodeBytesMatchesPythonQuotePlusSweep() {
+        let unescaped: Set<UInt8> = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~".utf8)
+        var expected = ""
+        for value in 0...255 {
+            let byte = UInt8(value)
+            if byte == 0x20 {
+                expected.append("+")
+            } else if unescaped.contains(byte) {
+                expected.append(Character(UnicodeScalar(byte)))
+            } else {
+                expected.append(String(format: "%%%02X", byte))
+            }
+        }
+        XCTAssertEqual(PostQueryExtractor.percentEncodeBytes(Data((0...255).map { UInt8($0) })), expected)
+    }
+
+    /// Owner decision (b): a non-file part with invalid UTF-8 keeps the
+    /// fbbf1e8 per-part base64 fallback (upstream HEAD raises instead).
+    func testPostExtractNonFileInvalidUTF8Fallback() {
+        let body = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"bad\"", body: Data([0x9C])),
+        ])
+        XCTAssertEqual(multipartQuery(body, boundary: "B"),
+                       "bad=__wb_post_data%3DnA%3D%3D")
+
+        // Per-part, not whole-body: a valid sibling part still encodes.
+        let mixed = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"ok\"", body: Data("yes".utf8)),
+            (headers: "Content-Disposition: form-data; name=\"bad\"", body: Data([0x9C])),
+        ])
+        XCTAssertEqual(multipartQuery(mixed, boundary: "B"),
+                       "ok=yes&bad=__wb_post_data%3DnA%3D%3D")
+    }
+
+    /// filename="" is falsy in Python terms: treated as a non-file part.
+    func testPostExtractEmptyFilenameIsNonFile() {
+        let binary = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"field\"; filename=\"\"",
+             body: Data([0x9C])),
+        ])
+        XCTAssertEqual(multipartQuery(binary, boundary: "B"),
+                       "field=__wb_post_data%3DnA%3D%3D")
+
+        let text = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"field\"; filename=\"\"",
+             body: Data("hello world".utf8)),
+        ])
+        XCTAssertEqual(multipartQuery(text, boundary: "B"), "field=hello+world")
+    }
+
+    func testPostExtractMultipartNoBoundaryFallback() {
+        let postData = Data("foo=bar&dir=%2Fbaz".utf8)
+        let query = PostQueryExtractor.queryExtract(
+            mime: "multipart/form-data",
+            length: String(postData.count),
+            data: postData,
+            url: "http://example.com/"
+        )
+        XCTAssertEqual(query, "__wb_post_data=Zm9vPWJhciZkaXI9JTJGYmF6")
+    }
+
+    /// Parser rewrite: content whitespace is kept (only framing CRLF is
+    /// stripped), so leading/trailing spaces percent-encode to '+'.
+    func testPostExtractMultipartTextPartPreservesWhitespace() {
+        let body = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"field\"",
+             body: Data(" hello ".utf8)),
+        ])
+        XCTAssertEqual(multipartQuery(body, boundary: "B"), "field=+hello+")
+    }
+
+    /// LF-only bodies keep the old \n\n header-separator fallback.
+    func testPostExtractMultipartLFOnlyFallback() {
+        let body = Data("--B\nContent-Disposition: form-data; name=\"a\"\n\nvalue\n--B--\n".utf8)
+        XCTAssertEqual(multipartQuery(body, boundary: "B"), "a=value")
+    }
+
+    /// filename="..." contains the substring name=" — params are parsed
+    /// by key, so param order cannot swap name and filename.
+    func testMultipartFilenameParamBeforeNameParam() {
+        let body = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; filename=\"blob\"; name=\"post_0\"",
+             body: Data([0x9C])),
+        ])
+        XCTAssertEqual(multipartQuery(body, boundary: "B"), "post_0=%9C")
+    }
+
+    /// Regression lock: post-test.warc.gz keys (form-urlencoded path,
+    /// untouched by the multipart rewrite) stay byte-identical.
+    func testPostTestFixtureKeysUnchanged() {
+        let res = indexFile("post-test.warc.gz", postAppend: true)
+        XCTAssertTrue(res.contains("org,httpbin)/post?__wb_method=post&foo=bar&test=abc"))
+        XCTAssertTrue(res.contains("org,httpbin)/post?__wb_method=post&a=1&b=[]&c=3"))
+        XCTAssertTrue(res.contains("org,httpbin)/post?__wb_method=post&data=^&foo=bar"))
+    }
+
+    /// Regression lock: post-test-more.warc multipart file parts encode
+    /// via quote_plus-on-bytes. Intentional diff vs the old String parser:
+    /// space is '+' (Python quote_plus), not '%20'.
+    func testPostTestMoreMultipartFixtureKeys() {
+        let res = indexFile("post-test-more.warc", postAppend: true)
+        print("post-test-more output:\n\(res)")
+        XCTAssertTrue(res.contains(
+            "\"requestBody\": \"test=some+data&another=more%5Edata\""))
+        // SURT layer (pre-existing, unchanged): URLComponents decodes
+        // %5E to '^' in the key; the query itself keeps quote_plus form.
+        XCTAssertTrue(res.contains(
+            "org,httpbin)/post?__wb_method=post&another=more^data&test=some+data"))
+        XCTAssertFalse(res.contains("some%20data"))
+    }
+
+    /// SURT interaction verified unchanged (SURT.swift untouched by G1):
+    /// URLComponents.query is nil for a lone %9C (percent-decoding is not
+    /// valid UTF-8), so the query drops out of the SURT key entirely.
+    /// Pre-existing Foundation behavior — pin it, do not "fix" it here.
+    func testSURTWithInvalidUTF8PercentEncodingDropsQuery() {
+        XCTAssertEqual(
+            SURT.surt("http://example.com/?__wb_method=POST&ts=1761714108199&post_0=%9C"),
+            "com,example)/")
+    }
 }
