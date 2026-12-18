@@ -34,38 +34,53 @@ public struct MultipartParser {
                 content = content.dropFirst()
             }
 
-            guard let (headerBytes, bodyBytes) = splitHeadersBody(Array(content)) else { continue }
-            let headers = String(bytes: headerBytes, encoding: .utf8)
+            guard let (headerBytes, bodyBytes) = splitHeadersBody(content) else { continue }
+            let headerData = Data([UInt8](headerBytes))
+            let headers = String(data: headerData, encoding: .utf8)
                 ?? String(decoding: headerBytes, as: UTF8.self)
             guard let params = dispositionParams(from: headers) else { continue }
-            parts.append(Part(name: params.name, filename: params.filename, raw: Data(bodyBytes)))
+            parts.append(Part(name: params.name, filename: params.filename, raw: Data([UInt8](bodyBytes))))
         }
         return parts
     }
 
-    private static func splitSections(_ bytes: [UInt8], delimiter: [UInt8]) -> [[UInt8]] {
-        var sections: [[UInt8]] = []
+    /// Split on `--boundary`, anchored per RFC 2046 (SHOULD-2): a
+    /// delimiter only counts at the start of the data or right after a
+    /// LF (which covers both LF and CRLF line endings), so boundary
+    /// bytes inside a binary part body cannot split it. Returns slices
+    /// (no per-section copies); the preceding line break stays at the
+    /// end of the previous section for `splitHeadersBody` to strip.
+    /// First-byte + `elementsEqual` scan (SHOULD-1): no per-byte heap
+    /// allocation, unlike the old `Array(slice) == needle` comparison.
+    private static func splitSections(_ bytes: [UInt8], delimiter: [UInt8]) -> [ArraySlice<UInt8>] {
+        var sections: [ArraySlice<UInt8>] = []
         var start = 0
         var i = 0
         while i + delimiter.count <= bytes.count {
-            if Array(bytes[i..<(i + delimiter.count)]) == delimiter {
-                sections.append(Array(bytes[start..<i]))
+            let anchored = i == 0 || bytes[i - 1] == 0x0A
+            if anchored, bytes[i] == delimiter[0],
+               bytes[i..<(i + delimiter.count)].elementsEqual(delimiter) {
+                sections.append(bytes[start..<i])
                 i += delimiter.count
                 start = i
             } else {
                 i += 1
             }
         }
-        sections.append(Array(bytes[start..<bytes.count]))
+        sections.append(bytes[start..<bytes.count])
         return sections
     }
 
-    private static func range(of needle: [UInt8], in haystack: [UInt8]) -> Range<Int>? {
+    private static func range(of needle: [UInt8], in haystack: ArraySlice<UInt8>) -> Range<Int>? {
         guard !needle.isEmpty, needle.count <= haystack.count else { return nil }
-        for i in 0...(haystack.count - needle.count) {
-            if Array(haystack[i..<(i + needle.count)]) == needle {
+        let lastStart = haystack.endIndex - needle.count
+        var i = haystack.startIndex
+        while i <= lastStart {
+            if haystack[i] == needle[0],
+               haystack[i..<(i + needle.count)].elementsEqual(needle) {
                 return i..<(i + needle.count)
             }
+            i += 1
         }
         return nil
     }
@@ -73,7 +88,8 @@ public struct MultipartParser {
     /// Split a section into header bytes and raw body bytes on the first
     /// blank line (`\r\n\r\n`, falling back to `\n\n`). Strips exactly one
     /// framing line break (CRLF or LF) from the end of the body.
-    private static func splitHeadersBody(_ section: [UInt8]) -> (headers: [UInt8], body: [UInt8])? {
+    private static func splitHeadersBody(_ section: ArraySlice<UInt8>)
+        -> (headers: ArraySlice<UInt8>, body: ArraySlice<UInt8>)? {
         let separator: Range<Int>?
         if let crlf = range(of: [0x0D, 0x0A, 0x0D, 0x0A], in: section) {
             separator = crlf
@@ -81,13 +97,14 @@ public struct MultipartParser {
             separator = range(of: [0x0A, 0x0A], in: section)
         }
         guard let sep = separator else { return nil }
-        var body = Array(section[sep.upperBound...])
-        if body.count >= 2, body[body.count - 2] == 0x0D, body[body.count - 1] == 0x0A {
-            body.removeLast(2)
+        var body = section[sep.upperBound...]
+        if body.count >= 2, body[body.index(body.endIndex, offsetBy: -2)] == 0x0D,
+           body[body.index(before: body.endIndex)] == 0x0A {
+            body = body.dropLast(2)
         } else if body.last == 0x0A {
-            body.removeLast()
+            body = body.dropLast()
         }
-        return (Array(section[..<sep.lowerBound]), body)
+        return (section[section.startIndex..<sep.lowerBound], body)
     }
 
     /// Parse `Content-Disposition` parameters by key, so `filename="..."`
@@ -146,6 +163,11 @@ public struct MultipartParser {
         return tokens
     }
 
+    // Note (SHOULD-8): this unescapes any `\x` to `x`. Python
+    // `cgi.parse_header` only handles `\\` and `\"`, but upstream
+    // postquery.py uses the `multipart` package, whose unquoting was
+    // UNVERIFIED at fix time (package unavailable, no installs/network).
+    // Kept as-is and documented rather than narrowed on a guess.
     private static func unquote(_ string: String) -> String {
         let trimmed = string.trimmingCharacters(in: .whitespaces)
         guard trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") else {
@@ -169,6 +191,7 @@ public struct MultipartParser {
 }
 
 public enum MultipartError: Error {
-    case invalidEncoding
+    // `invalidEncoding` removed (SHOULD-9): grep-verified never thrown
+    // anywhere. Header parsing falls back to lossy UTF-8 decoding.
     case missingBoundary
 }

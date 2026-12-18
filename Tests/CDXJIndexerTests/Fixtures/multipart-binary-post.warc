@@ -1,0 +1,41 @@
+WARC/1.0
+WARC-Type: response
+WARC-Record-ID: <urn:uuid:11111111-1111-1111-1111-111111111111>
+WARC-Date: 2024-01-01T00:00:00Z
+WARC-Target-URI: http://example.com/
+WARC-IP-Address: 127.0.0.1
+Content-Type: application/http;msgtype=response
+Content-Length: 66
+
+HTTP/1.1 200 OK
+Content-Type: text/plain
+Content-Length: 2
+
+ok
+
+WARC/1.0
+WARC-Type: request
+WARC-Record-ID: <urn:uuid:22222222-2222-2222-2222-222222222222>
+WARC-Date: 2024-01-01T00:00:00Z
+WARC-Target-URI: http://example.com/
+WARC-Concurrent-To: <urn:uuid:11111111-1111-1111-1111-111111111111>
+Content-Type: application/http;msgtype=request
+Content-Length: 439
+
+POST / HTTP/1.1
+Host: example.com
+Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryXcDvJJ9bNZr1ZUTB
+Content-Length: 296
+
+------WebKitFormBoundaryXcDvJJ9bNZr1ZUTB
+Content-Disposition: form-data;name="ts"
+
+1761714108199
+------WebKitFormBoundaryXcDvJJ9bNZr1ZUTB
+Content-Disposition: form-data; name="post_0"; filename="blob"
+Content-Type: application/octet-stream
+
+œ
+------WebKitFormBoundaryXcDvJJ9bNZr1ZUTB--
+
+

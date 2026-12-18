@@ -117,6 +117,10 @@ No other external dependencies.
 - **AMF parsing** (`application/x-amf` POST bodies) is not implemented — these are extremely niche Flash/ActionScript payloads. The extractor prints a warning and returns empty for this content type.
 - Minor differences in ARC file offset/length tracking (1-2 byte variance).
 - URL encoding of special characters in POST query parameters may differ slightly (e.g., `[]` vs `%5B%5D`).
+- **Multipart non-file invalid-UTF-8 parts (decision b):** a non-file part whose bytes are not valid UTF-8 keeps the upstream `fbbf1e8` per-part base64 fallback (`name=__wb_post_data%3D<base64>`), deliberately diverging from current upstream HEAD, which raises and aborts. One malformed part must not abort indexing. `filename=""` is treated as a non-file part (Python falsy parity).
+- **Multipart space encoding:** text/file values use Python `quote_plus` (space → `+`), not `%20`. Existing indexes built with the old String parser therefore change keys for multipart values containing spaces (e.g. `post-test-more.warc`: `test=some+data`, previously `some%20data`) and need reindexing.
+- **SURT query fallback:** when a URL's percent-decoded query is not valid UTF-8 (e.g. a binary multipart part encoded as `%9C`), the SURT key now retains the percent-encoded query (lowercased and sorted, so `__wb_method=post` survives) instead of dropping the query entirely. Byte-level Python `surt` canonicalization is not implemented: when the decoded query is valid UTF-8, the previous decoded behavior is preserved (e.g. `%5E` appears as `^` in keys). Python-surt golden for the `%9C` vector is UNVERIFIED (the `surt` package was unavailable when the fix landed); tests assert the structural key.
+- **Truncation risk (decision 5, unchanged):** Python truncates extracted POST queries to 4096 chars (`MAX_QUERY_LENGTH`); this port defines `PostQueryExtractor.truncate` but does not wire it into `queryExtract`. Multipart file parts now expand up to 3× raw size (`%XX` per byte), so a large upload produces a very long urlkey line until truncation is wired up.
 
 ## Running Tests
 

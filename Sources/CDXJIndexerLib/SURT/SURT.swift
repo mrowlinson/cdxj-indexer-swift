@@ -24,7 +24,11 @@ public struct SURT {
             }
         }
 
-        // Build the SURT key — lowercase first, then sort query params
+        // Build the SURT key — lowercase first, then sort query params.
+        // `canonical.query` falls back to the percent-encoded query when
+        // decoding would be invalid UTF-8 (see URLCanonicalizer), so a
+        // query like post_0=%9C is kept (lowercased to %9c) instead of
+        // dropping __wb_method=post and collapsing onto the bare GET key.
         var result = surtHost + ")" + canonical.path
         if let query = canonical.query, !query.isEmpty {
             // Sort query parameters for canonical form (matching Python surt library)

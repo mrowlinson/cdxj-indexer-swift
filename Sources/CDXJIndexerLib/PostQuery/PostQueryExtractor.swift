@@ -62,32 +62,39 @@ public struct PostQueryExtractor {
                     .trimmingCharacters(in: .whitespaces)
                     .split(separator: ";").first.map(String.init) ?? ""
                 if !boundary.isEmpty {
-                    do {
-                        let parts = try MultipartParser.parse(data: queryData, boundary: boundary)
-                        return parts.map { part -> String in
-                            let encodedName = formEncode(part.name)
-                            let encodedValue: String
-                            if let filename = part.filename, !filename.isEmpty {
-                                // File part: percent-encode the raw bytes
-                                // (upstream fbbf1e8; matches the bytes pywb's
-                                // cgi.FieldStorage produces at replay time).
-                                encodedValue = percentEncodeBytes(part.raw)
-                            } else if let value = String(data: part.raw, encoding: .utf8) {
-                                encodedValue = formEncode(value)
-                            } else {
-                                // OWNER DECISION (b): retain the fbbf1e8
-                                // per-part base64 fallback for a non-file
-                                // part that is not valid UTF-8, deliberately
-                                // diverging from upstream HEAD (03e4307
-                                // removed the fallback and raises) so one
-                                // malformed part cannot abort indexing.
-                                encodedValue = formEncode(handleBinary(part.raw))
-                            }
-                            return "\(encodedName)=\(encodedValue)"
-                        }.joined(separator: "&")
-                    } catch {
+                    // SHOULD-9: `parse` only throws `missingBoundary` on an
+                    // empty boundary, already excluded by the guard above,
+                    // so the old do/catch was dead. `try?`+guard keeps the
+                    // whole-body base64 fallback defensively, with no
+                    // dead catch block.
+                    guard let parts = try? MultipartParser.parse(data: queryData, boundary: boundary) else {
                         return handleBinary(queryData)
                     }
+                    return parts.map { part -> String in
+                        let encodedName = formEncode(part.name)
+                        let encodedValue: String
+                        if let filename = part.filename, !filename.isEmpty {
+                            // File part: percent-encode the raw bytes
+                            // (upstream fbbf1e8; matches the bytes pywb's
+                            // cgi.FieldStorage produces at replay time).
+                            encodedValue = percentEncodeBytes(part.raw)
+                        } else if String(data: part.raw, encoding: .utf8) != nil {
+                            // SHOULD-3: validate UTF-8 via String, then
+                            // encode the raw bytes directly. Byte-identical
+                            // for valid UTF-8, and avoids BOM/library decode
+                            // divergence (Python decode('utf-8') keeps U+FEFF).
+                            encodedValue = percentEncodeBytes(part.raw)
+                        } else {
+                            // OWNER DECISION (b): retain the fbbf1e8
+                            // per-part base64 fallback for a non-file
+                            // part that is not valid UTF-8, deliberately
+                            // diverging from upstream HEAD (03e4307
+                            // removed the fallback and raises) so one
+                            // malformed part cannot abort indexing.
+                            encodedValue = formEncode(handleBinary(part.raw))
+                        }
+                        return "\(encodedName)=\(encodedValue)"
+                    }.joined(separator: "&")
                 }
             }
             return handleBinary(queryData)

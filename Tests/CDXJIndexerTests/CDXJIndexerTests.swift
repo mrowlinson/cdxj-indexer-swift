@@ -354,37 +354,84 @@ final class CDXJIndexerTests: XCTestCase {
         XCTAssertEqual(multipartQuery(body, boundary: "B"), "post_0=%9C")
     }
 
-    /// Regression lock: post-test.warc.gz keys (form-urlencoded path,
-    /// untouched by the multipart rewrite) stay byte-identical.
-    func testPostTestFixtureKeysUnchanged() {
-        let res = indexFile("post-test.warc.gz", postAppend: true)
-        XCTAssertTrue(res.contains("org,httpbin)/post?__wb_method=post&foo=bar&test=abc"))
-        XCTAssertTrue(res.contains("org,httpbin)/post?__wb_method=post&a=1&b=[]&c=3"))
-        XCTAssertTrue(res.contains("org,httpbin)/post?__wb_method=post&data=^&foo=bar"))
+    private func goldenOutput(_ filename: String) throws -> String {
+        try String(contentsOfFile: fixturesPath(filename), encoding: .utf8)
     }
 
-    /// Regression lock: post-test-more.warc multipart file parts encode
-    /// via quote_plus-on-bytes. Intentional diff vs the old String parser:
-    /// space is '+' (Python quote_plus), not '%20'.
-    func testPostTestMoreMultipartFixtureKeys() {
+    /// Regression lock (SHOULD-5): full post-test.warc.gz index output
+    /// equals the checked-in golden byte-for-byte, proving the
+    /// form-urlencoded keys are unchanged (stronger than `contains`).
+    /// Golden keys verified manually against the previously pinned keys:
+    /// foo=bar&test=abc, a=1&b=[]&c=3, data=^&foo=bar (all with
+    /// __wb_method=post). SURT fallback does not churn them: their
+    /// decoded queries are valid UTF-8, so the old path is untouched.
+    func testPostTestFixtureKeysUnchanged() throws {
+        let res = indexFile("post-test.warc.gz", postAppend: true)
+        XCTAssertEqual(res, try goldenOutput("post-test.golden.txt"))
+    }
+
+    /// Regression lock (SHOULD-5): full post-test-more.warc output equals
+    /// its golden. Only intentional churn vs the pre-G1 String parser is
+    /// space as '+' (Python quote_plus), not '%20' — visible in
+    /// requestBody `test=some+data&another=more%5Edata`. SURT layer: the
+    /// decoded query is valid UTF-8, so %5E still decodes to '^' in the
+    /// key (pre-existing behavior, unchanged by the SURT fallback).
+    /// Golden verified manually: record 1 key matches the previously
+    /// pinned `another=more^data&test=some+data`; records 2-3 are the
+    /// JSON / binary-fallback paths with sorted, lowercased keys.
+    func testPostTestMoreMultipartFixtureKeys() throws {
         let res = indexFile("post-test-more.warc", postAppend: true)
-        print("post-test-more output:\n\(res)")
-        XCTAssertTrue(res.contains(
-            "\"requestBody\": \"test=some+data&another=more%5Edata\""))
-        // SURT layer (pre-existing, unchanged): URLComponents decodes
-        // %5E to '^' in the key; the query itself keeps quote_plus form.
-        XCTAssertTrue(res.contains(
-            "org,httpbin)/post?__wb_method=post&another=more^data&test=some+data"))
+        XCTAssertEqual(res, try goldenOutput("post-test-more.golden.txt"))
         XCTAssertFalse(res.contains("some%20data"))
     }
 
-    /// SURT interaction verified unchanged (SURT.swift untouched by G1):
-    /// URLComponents.query is nil for a lone %9C (percent-decoding is not
-    /// valid UTF-8), so the query drops out of the SURT key entirely.
-    /// Pre-existing Foundation behavior — pin it, do not "fix" it here.
-    func testSURTWithInvalidUTF8PercentEncodingDropsQuery() {
+    /// Non-ASCII text field (SHOULD-4): é (U+00E9, UTF-8 C3 A9) in a
+    /// non-file part must percent-encode to %C3%A9 from the raw bytes.
+    /// Locks out the old formEncode Unicode-alphanumerics leak.
+    func testPostExtractMultipartNonASCIITextPart() {
+        let body = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"field\"",
+             body: Data("café".utf8)),
+        ])
+        XCTAssertEqual(multipartQuery(body, boundary: "B"), "field=caf%C3%A9")
+    }
+
+    /// Delimiter anchoring (SHOULD-2, RFC 2046): `--boundary` inside a
+    /// binary part body, not at line start (not after CRLF/LF, not at
+    /// body start), must not split the part.
+    func testMultipartBoundaryMidLineDoesNotSplit() {
+        let body = makeMultipartBody(boundary: "B", parts: [
+            (headers: "Content-Disposition: form-data; name=\"f\"; filename=\"blob\"",
+             body: Data("xx--Bnot-a-delimiter yy".utf8)),
+        ])
+        XCTAssertEqual(multipartQuery(body, boundary: "B"),
+                       "f=xx--Bnot-a-delimiter+yy")
+    }
+
+    /// SURT keeps the query for invalid-UTF-8 percent-encodings
+    /// (MUST-1, opus decision 4 reversed). Upstream vector:
+    /// post_0=%9C must survive, lowercased and sorted, with
+    /// __wb_method=post retained. Python-surt golden UNVERIFIED:
+    /// the `surt` package was unavailable at fix time (no installs,
+    /// no network), so this is a structural golden — query preserved,
+    /// __wb_method=post present, post_0=%9c lowercased, params sorted.
+    func testSURTWithInvalidUTF8PercentEncodingKeepsQuery() {
         XCTAssertEqual(
             SURT.surt("http://example.com/?__wb_method=POST&ts=1761714108199&post_0=%9C"),
-            "com,example)/")
+            "com,example)/?__wb_method=post&post_0=%9c&ts=1761714108199")
+    }
+
+    /// End-to-end (MUST-2): synthetic WARC whose request is the upstream
+    /// %9C multipart vector must index to the full SURT urlkey above —
+    /// not the bare GET key. This is the user-visible regression the
+    /// extractor-level tests alone could not catch.
+    func testIndexBinaryMultipartPostKeepsFullURLKey() {
+        let res = indexFile("multipart-binary-post.warc", postAppend: true)
+        let lines = res.split(separator: "\n")
+        XCTAssertEqual(lines.count, 1)
+        let urlkey = lines.first.map { $0.split(separator: " ").first.map(String.init) }
+        XCTAssertEqual(urlkey,
+                       "com,example)/?__wb_method=post&post_0=%9c&ts=1761714108199")
+        XCTAssertTrue(res.contains("\"requestBody\": \"ts=1761714108199&post_0=%9C\""))
     }
 }
